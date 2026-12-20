@@ -154,6 +154,20 @@ def clean_data(df):
         df.loc[missing_totals, "food_sales"]
     )
 
+    # ---------------------------------------
+    # 5. EFFICIENCY VARIABLES
+    # ---------------------------------------
+
+    # Sales per customer
+    df["sales_per_customer"] = (
+        df["total_sales"] / df["customers"].replace(0, float("nan"))
+    )
+
+    # Customers per staff hour
+    df["customers_per_staff_hour"] = (
+        df["customers"] / df["staff_hours"].replace(0, float("nan"))
+    )
+
     return df
 
 def get_operating_report(df):
