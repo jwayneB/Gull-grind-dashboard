@@ -1,6 +1,7 @@
 import streamlit as st
 import pandas as pd
 import plotly.express as px
+import numpy as np
 from data_utils import (
     load_data, 
     clean_data,
@@ -361,9 +362,7 @@ with tabs[1]:
     st.caption(
         f"Each line represents a store's {aggregation.lower()} "
         f"total for {selected_measure.lower()}. "
-        "Higher points indicate greater sales or customer "
-        "activity during that period. "
-        "Closed days contribute zero to the totals."
+
     )
 
     st.caption(
@@ -558,8 +557,6 @@ with tabs[2]:
     st.caption(
         f"Each bar represents the average {selected_measure.lower()} "
         f"per open day for a particular {selected_pattern.lower()} "
-        "category. Taller bars indicate greater average activity. "
-        "Closed days are excluded from these calculations."
     )
 
     
@@ -640,136 +637,610 @@ with tabs[3]:
     st.header("Weather Analysis")
 
     st.write(
-        "Explore how temperature and precipitation "
-        "relate to sales and customer activity across "
-        "Gull & Grind locations."
+        "Explore how temperature and precipitation relate "
+        "to sales and customer activity across Gull & Grind locations."
     )
 
     # ---------------------------------------
     # 1. PREPARE DATA
     # ---------------------------------------
 
-    # Only include days when stores were open
+    # Include open store-days only
     weather_data = filtered_sales[
         filtered_sales["open"] == 1
     ].copy()
 
-    # Identify wet and dry days
-    weather_data["precipitation_category"] = (
-        weather_data["precip_mm"]
-        .apply(
-            lambda x: "Wet" if x > 0 else "Dry"
-        )
-    )
+    if weather_data.empty:
 
-    # Define units for the selected measure
-    if measure_column == "customers":
-
-        y_label = "Customers (transactions)"
-
-        average_label = (
-            "Average Customers per Open Day"
+        st.info(
+            "No open store-days are available for "
+            "the selected stores and date range."
         )
 
     else:
 
-        y_label = "Sales (CAD)"
-
-        average_label = (
-            "Average Sales per Open Day (CAD)"
+        # Classify precipitation
+        weather_data["precipitation_category"] = np.where(
+            weather_data["precip_mm"] > 0,
+            "Wet",
+            "Dry"
         )
 
-    # ---------------------------------------
-    # 2. TEMPERATURE ANALYSIS
-    # ---------------------------------------
+        # Define measurement units
+        if measure_column == "customers":
 
-    st.subheader("Temperature and Activity")
+            y_label = "Customers (transactions)"
+
+            average_label = (
+                "Average Customers per Open Day (transactions)"
+            )
+
+        else:
+
+            y_label = "Sales (CAD)"
+
+            average_label = (
+                "Average Sales per Open Day (CAD)"
+            )
+
+        # ---------------------------------------
+        # 2. TEMPERATURE SCATTER PLOT
+        # ---------------------------------------
+
+        st.subheader("Temperature and Activity")
+
+        st.write(
+            "Examine how the selected measure changes "
+            "with daily high temperature."
+        )
+
+        show_trendline = st.checkbox(
+            "Show Linear Trend Line",
+            value=True,
+            key="weather_trendline"
+        )
+
+        # Use originally observed temperatures
+        temperature_data = weather_data[
+            weather_data["temp_high_c_missing"] == 0
+        ].copy()
+
+        if temperature_data.empty:
+
+            st.info(
+                "No observations with originally recorded "
+                "temperatures are available."
+            )
+
+        else:
+
+            # Only fit lines when sufficient variation exists
+            valid_trendline = (
+                show_trendline
+                and len(temperature_data) >= 3
+                and temperature_data["temp_high_c"].nunique() > 1
+            )
+
+            fig_temp = px.scatter(
+                temperature_data,
+                x="temp_high_c",
+                y=measure_column,
+                color="store_name",
+                trendline=(
+                    "ols" if valid_trendline else None
+                ),
+                title=(
+                    f"{selected_measure} vs. Daily High Temperature"
+                ),
+                labels={
+                    "temp_high_c": "Daily High Temperature (°C)",
+                    measure_column: y_label,
+                    "store_name": "Store"
+                },
+                hover_data={
+                    "date": True,
+                    "store_name": False,
+                    "temp_high_c": ":.1f",
+                    measure_column: ":,.2f"
+                },
+                opacity=0.6
+            )
+
+            fig_temp.update_layout(
+                xaxis_title="Daily High Temperature (°C)",
+                yaxis_title=y_label,
+                legend_title_text="Store"
+            )
+
+            st.plotly_chart(
+                fig_temp,
+                use_container_width=True
+            )
+
+            st.caption(
+                "Each point represents one open store-day. "
+            )
+
+        # ---------------------------------------
+        # 3. TEMPERATURE THRESHOLD ANALYSIS
+        # ---------------------------------------
+
+        st.subheader("Temperature Threshold Analysis")
+
+        st.write(
+            "Choose a temperature threshold to compare "
+            "average activity on cooler and warmer days."
+        )
+
+        # Calculate slider boundaries
+        min_temp = int(
+            np.floor(weather_data["temp_high_c"].min())
+        )
+
+        max_temp = int(
+            np.ceil(weather_data["temp_high_c"].max())
+        )
+
+        if min_temp == max_temp:
+
+            threshold = min_temp
+
+            st.info(
+                f"All selected observations have temperatures "
+                f"near {threshold}°C."
+            )
+
+        else:
+
+            threshold = st.slider(
+                "Temperature Threshold (°C)",
+                min_value=min_temp,
+                max_value=max_temp,
+                value=int(np.clip(20, min_temp, max_temp)),
+                step=1,
+                key="weather_threshold"
+            )
+
+        # Classify observations
+        weather_data["temperature_category"] = np.where(
+            weather_data["temp_high_c"] < threshold,
+            f"Below {threshold}°C",
+            f"At Least {threshold}°C"
+        )
+
+        # Calculate average activity
+        threshold_summary = (
+            weather_data
+            .groupby(
+                ["store_name", "temperature_category"],
+                as_index=False
+            )
+            .agg(
+                average_measure=(measure_column, "mean"),
+                open_days=("date", "count")
+            )
+        )
+
+        # ---------------------------------------
+        # FIX THE Y-AXIS SCALE
+        # ---------------------------------------
+
+        possible_thresholds = range(
+            min_temp,
+            max_temp + 1
+        )
+
+        max_average = 0
+
+        for t in possible_thresholds:
+
+            temp_groups = weather_data.assign(
+                temp_group=np.where(
+                    weather_data["temp_high_c"] < t,
+                    "Below",
+                    "Above"
+                )
+            )
+
+            group_averages = (
+                temp_groups
+                .groupby(["store_name", "temp_group"])[measure_column]
+                .mean()
+            )
+
+            if not group_averages.empty:
+                max_average = max(
+                    max_average,
+                    group_averages.max()
+                )
+
+        fixed_y_max = max_average * 1.1
+
+        # Display threshold comparison
+        fig_threshold = px.bar(
+            threshold_summary,
+            x="temperature_category",
+            y="average_measure",
+            color="store_name",
+            barmode="group",
+            title=(
+                f"Average Open-Day {selected_measure} "
+                f"Below and Above {threshold}°C"
+            ),
+            labels={
+                "temperature_category": "Temperature Category",
+                "average_measure": average_label,
+                "store_name": "Store"
+            },
+            category_orders={
+                "temperature_category": [
+                    f"Below {threshold}°C",
+                    f"At Least {threshold}°C"
+                ]
+            },
+            hover_data={
+                "average_measure": ":,.2f",
+                "open_days": True
+            }
+        )
+
+        fig_threshold.update_layout(
+            xaxis_title="Temperature Category",
+            yaxis_title=average_label,
+            legend_title_text="Store",
+            yaxis=dict(
+                range=[0, fixed_y_max]
+            )
+        )
+
+
+        st.plotly_chart(
+            fig_threshold,
+            use_container_width=True
+        )
+
+        st.caption(
+            f"Each bar shows average {selected_measure.lower()} "
+            f"per open day below or at least {threshold}°C. "
+        )
+        # ---------------------------------------
+        # 4. TEMPERATURE SUMMARY TABLE
+        # ---------------------------------------
+
+        with st.expander("View Temperature Threshold Data"):
+
+            st.dataframe(
+                threshold_summary.rename(
+                    columns={
+                        "store_name": "Store",
+                        "temperature_category": "Temperature Category",
+                        "average_measure": "Average per Open Day",
+                        "open_days": "Open Days"
+                    }
+                ),
+                hide_index=True,
+                use_container_width=True
+            )
+
+        # ---------------------------------------
+        # 5. WET VS. DRY ANALYSIS
+        # ---------------------------------------
+
+        st.subheader("Wet vs. Dry Days")
+
+        st.write(
+            "Compare average activity on days with "
+            "and without recorded precipitation."
+        )
+
+        precipitation_summary = (
+            weather_data
+            .groupby(
+                ["store_name", "precipitation_category"],
+                as_index=False
+            )
+            .agg(
+                average_measure=(measure_column, "mean"),
+                open_days=("date", "count")
+            )
+        )
+
+        fig_precip = px.bar(
+            precipitation_summary,
+            x="precipitation_category",
+            y="average_measure",
+            color="store_name",
+            barmode="group",
+            title=(
+                f"Average Open-Day {selected_measure}: "
+                "Wet vs. Dry Days"
+            ),
+            labels={
+                "precipitation_category": "Precipitation Condition",
+                "average_measure": average_label,
+                "store_name": "Store"
+            },
+            category_orders={
+                "precipitation_category": ["Dry", "Wet"]
+            },
+            hover_data={
+                "average_measure": ":,.2f",
+                "open_days": True
+            }
+        )
+
+        fig_precip.update_layout(
+            xaxis_title="Precipitation Condition",
+            yaxis_title=average_label,
+            legend_title_text="Store"
+        )
+
+        st.plotly_chart(
+            fig_precip,
+            use_container_width=True
+        )
+
+        st.caption(
+            "Each bar represents average activity per "
+            "open day."
+        )
+
+        # ---------------------------------------
+        # 6. PRECIPITATION SUMMARY TABLE
+        # ---------------------------------------
+
+        with st.expander("View Precipitation Summary Data"):
+
+            summary_table = precipitation_summary.copy()
+
+            summary_table["precipitation_category"] = (
+                pd.Categorical(
+                    summary_table["precipitation_category"],
+                    categories=["Dry", "Wet"],
+                    ordered=True
+                )
+            )
+
+            summary_table = summary_table.sort_values(
+                ["store_name", "precipitation_category"]
+            )
+
+            st.dataframe(
+                summary_table.rename(
+                    columns={
+                        "store_name": "Store",
+                        "precipitation_category": "Condition",
+                        "average_measure": "Average per Open Day",
+                        "open_days": "Open Days"
+                    }
+                ),
+                hide_index=True,
+                use_container_width=True
+            )
+
+
+# TAB 5: STORE EFFICIENCY
+with tabs[4]:
+
+    st.header("Store Efficiency")
 
     st.write(
-        "Examine how the selected measure changes "
-        "with daily high temperature."
+        "Evaluate revenue per customer, staffing efficiency, "
+        "and differences between promotional and ordinary days."
     )
 
-    # Option to display a trend line
-    show_trendline = st.checkbox(
-        "Show Linear Trend Line",
-        value=True
-    )
+    # ---------------------------------------
+    # 1. PREPARE DATA
+    # ---------------------------------------
 
-    # Use originally observed temperatures only
-    temperature_data = weather_data[
-        weather_data["temp_high_c_missing"] == 0
+    # Only include open store-days
+    efficiency_data = filtered_sales[
+        filtered_sales["open"] == 1
     ].copy()
 
-    # Create scatter plot
-    fig_temp = px.scatter(
-        temperature_data,
-        x="temp_high_c",
-        y=measure_column,
-        color="store_name",
-        trendline=(
-            "ols" if show_trendline else None
-        ),
-        title=(
-            f"{selected_measure} vs. Daily High Temperature"
-        ),
-        labels={
-            "temp_high_c": "Daily High Temperature (°C)",
-            measure_column: y_label,
-            "store_name": "Store"
-        },
-        hover_data={
-            "date": True,
-            "store_name": False,
-            "temp_high_c": ":.1f",
-            measure_column: ":.2f"
-        },
-        opacity=0.6
+    # Determine selected revenue category
+    sales_columns = [
+        "total_sales",
+        "coffee_sales",
+        "ice_cream_sales",
+        "food_sales"
+    ]
+
+    sales_column = (
+        measure_column
+        if measure_column in sales_columns
+        else "total_sales"
     )
 
-    fig_temp.update_layout(
-        xaxis_title="Daily High Temperature (°C)",
-        yaxis_title=y_label,
-        legend_title_text="Store"
+    sales_labels = {
+        "total_sales": "Total Sales",
+        "coffee_sales": "Coffee Sales",
+        "ice_cream_sales": "Ice Cream Sales",
+        "food_sales": "Food Sales"
+    }
+
+    sales_label = sales_labels[sales_column]
+
+    # ---------------------------------------
+    # 2. OVERALL EFFICIENCY METRICS
+    # ---------------------------------------
+
+    st.subheader("Overall Efficiency")
+
+    total_revenue = efficiency_data[sales_column].sum()
+    total_customers = efficiency_data["customers"].sum()
+    total_staff_hours = efficiency_data["staff_hours"].sum()
+
+    sales_per_customer = (
+        total_revenue / total_customers
+        if total_customers > 0
+        else float("nan")
+    )
+
+    customers_per_staff_hour = (
+        total_customers / total_staff_hours
+        if total_staff_hours > 0
+        else float("nan")
+    )
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.metric(
+            label=f"{sales_label} per Customer",
+            value=(
+                f"${sales_per_customer:,.2f}"
+                if pd.notna(sales_per_customer)
+                else "N/A"
+            )
+        )
+
+    with col2:
+        st.metric(
+            label="Customers per Staff Hour",
+            value=(
+                f"{customers_per_staff_hour:,.2f}"
+                if pd.notna(customers_per_staff_hour)
+                else "N/A"
+            )
+        )
+
+    st.caption(
+        "Efficiency metrics are calculated using ratios "
+        "between total sales and total customers," 
+        " across selected open store-days."
+    )
+
+    # ---------------------------------------
+    # 3. STORE EFFICIENCY COMPARISON
+    # ---------------------------------------
+
+    st.subheader("Efficiency by Store")
+
+    store_efficiency = (
+        efficiency_data
+        .groupby("store_name", as_index=False)
+        .agg(
+            total_revenue=(sales_column, "sum"),
+            total_customers=("customers", "sum"),
+            total_staff_hours=("staff_hours", "sum")
+        )
+    )
+
+    store_efficiency["sales_per_customer"] = (
+        store_efficiency["total_revenue"]
+        / store_efficiency["total_customers"].replace(
+            0, float("nan")
+        )
+    )
+
+    store_efficiency["customers_per_staff_hour"] = (
+        store_efficiency["total_customers"]
+        / store_efficiency["total_staff_hours"].replace(
+            0, float("nan")
+        )
+    )
+
+    # Select efficiency metric
+    efficiency_options = {
+        f"{sales_label} per Customer": "sales_per_customer",
+        "Customers per Staff Hour": "customers_per_staff_hour"
+    }
+
+    selected_efficiency = st.selectbox(
+        "Select Efficiency Metric",
+        options=list(efficiency_options.keys()),
+        key="efficiency_metric"
+    )
+
+    efficiency_column = efficiency_options[selected_efficiency]
+
+    if efficiency_column == "sales_per_customer":
+
+        efficiency_label = (
+            f"{sales_label} per Customer (CAD/customer)"
+        )
+
+    else:
+
+        efficiency_label = (
+            "Customers per Staff Hour (transactions/hour)"
+        )
+
+    # Create store comparison chart
+    fig_efficiency = px.bar(
+        store_efficiency,
+        x="store_name",
+        y=efficiency_column,
+        color="store_name",
+        title=f"{selected_efficiency} by Store",
+        labels={
+            "store_name": "Store",
+            efficiency_column: efficiency_label
+        },
+        hover_data={
+            efficiency_column: ":,.2f"
+        }
+    )
+
+    fig_efficiency.update_layout(
+        xaxis_title="Store",
+        yaxis_title=efficiency_label,
+        showlegend=False
     )
 
     st.plotly_chart(
-        fig_temp,
+        fig_efficiency,
         use_container_width=True
     )
 
     st.caption(
-        "Each point represents one open store-day. "
-        "The horizontal axis shows the daily high "
-        "temperature, while the vertical axis shows "
-        f"{selected_measure.lower()}. "
-        "An upward trend suggests greater activity "
-        "at higher temperatures, while a downward "
-        "trend suggests the opposite."
-    )
-
-    st.caption(
-        "Originally missing temperatures are excluded "
-        "from this chart. Trend lines describe associations "
-        "and do not establish causation."
+        f"Each bar shows {selected_efficiency.lower()} "
+        "for a selected store, calculated using the "
+        "ratio of totals across its open days."
     )
 
     # ---------------------------------------
-    # 3. PRECIPITATION ANALYSIS
+    # 4. PROMOTION ANALYSIS
     # ---------------------------------------
 
-    st.subheader("Wet vs. Dry Days")
+    st.subheader("Promotion Effectiveness")
 
     st.write(
-        "Compare average activity on days with "
-        "and without recorded precipitation."
+        "Compare promotional days with ordinary days "
+        "on the same weekday at each store."
     )
 
-    # Calculate average activity per open day
-    precipitation_summary = (
-        weather_data
+    # Label promotion status
+    efficiency_data["promotion_status"] = (
+        efficiency_data["promo"].map({
+            0: "No Promotion",
+            1: "Promotion"
+        })
+    )
+
+    weekday_order = [
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday"
+    ]
+
+    # ---------------------------------------
+    # 5. CALCULATE PROMOTION AVERAGES
+    # ---------------------------------------
+
+    promotion_summary = (
+        efficiency_data
         .groupby(
-            ["store_name", "precipitation_category"],
+            [
+                "store_name",
+                "day_of_week",
+                "promotion_status"
+            ],
             as_index=False
         )
         .agg(
@@ -778,76 +1249,178 @@ with tabs[3]:
         )
     )
 
-    # Create grouped bar chart
-    fig_precip = px.bar(
-        precipitation_summary,
-        x="precipitation_category",
-        y="average_measure",
-        color="store_name",
-        barmode="group",
-        title=(
-            f"Average Open-Day {selected_measure}: "
-            "Wet vs. Dry Days"
-        ),
-        labels={
-            "precipitation_category": "Precipitation",
-            "average_measure": average_label,
-            "store_name": "Store"
-        },
-        category_orders={
-            "precipitation_category": ["Dry", "Wet"]
-        },
-        hover_data={
-            "average_measure": ":,.2f",
-            "open_days": True
-        }
+    # Identify store-weekday combinations
+    # containing both promotion statuses
+    matched_groups = (
+        promotion_summary
+        .groupby(["store_name", "day_of_week"])[
+            "promotion_status"
+        ]
+        .nunique()
     )
 
-    fig_precip.update_layout(
-        xaxis_title="Precipitation Category",
-        yaxis_title=average_label,
-        legend_title_text="Store"
-    )
+    matched_groups = matched_groups[
+        matched_groups == 2
+    ].index
 
-    st.plotly_chart(
-        fig_precip,
-        use_container_width=True
-    )
-
-    st.caption(
-        "Each bar represents average activity per "
-        "open day under the corresponding precipitation "
-        "condition. Wet days have recorded precipitation "
-        "greater than 0 mm, including rain or snow. "
-        "Closed days are excluded."
+    # Retain only matched weekday comparisons
+    promotion_summary = (
+        promotion_summary
+        .set_index(["store_name", "day_of_week"])
+        .loc[
+            lambda df: df.index.isin(matched_groups)
+        ]
+        .reset_index()
     )
 
     # ---------------------------------------
-    # 4. PRECIPITATION SUMMARY TABLE
+    # 6. PROMOTION COMPARISON CHART
     # ---------------------------------------
 
-    with st.expander("View Precipitation Summary Data"):
+    if measure_column == "customers":
 
-        summary_table = precipitation_summary.copy()
+        promotion_label = (
+            "Average Customers per Open Day (transactions)"
+        )
 
-        # Order categories
-        summary_table["precipitation_category"] = (
-            pd.Categorical(
-                summary_table["precipitation_category"],
-                categories=["Dry", "Wet"],
-                ordered=True
+    else:
+
+        promotion_label = (
+            "Average Sales per Open Day (CAD)"
+        )
+
+    if promotion_summary.empty:
+
+        st.info(
+            "No matching promotion and non-promotion "
+            "weekdays are available for the selected "
+            "stores and date range."
+        )
+
+    else:
+
+        fig_promotion = px.bar(
+            promotion_summary,
+            x="day_of_week",
+            y="average_measure",
+            color="promotion_status",
+            barmode="group",
+            facet_row="store_name",
+            title=(
+                f"Promotion vs. Ordinary Days: "
+                f"{selected_measure}"
+            ),
+            labels={
+                "day_of_week": "Day of Week",
+                "average_measure": promotion_label,
+                "promotion_status": "Promotion Status"
+            },
+            category_orders={
+                "day_of_week": weekday_order,
+                "promotion_status": [
+                    "No Promotion",
+                    "Promotion"
+                ]
+            },
+            hover_data={
+                "average_measure": ":,.2f",
+                "open_days": True
+            },
+            height=max(
+                450,
+                300 * promotion_summary["store_name"].nunique()
+            )
+        )
+        
+        fig_promotion.for_each_annotation(
+            lambda a: a.update(
+                text=a.text.split("=")[-1]
             )
         )
 
+        fig_promotion.update_layout(
+            xaxis_title="Day of Week",
+            legend_title_text="Promotion Status"
+        )
+
+                # ---------------------------------------
+        # Y-AXIS FORMATTING
+        # ---------------------------------------
+
+        if promotion_summary["store_name"].nunique() == 1:
+
+            # Single store: display normal y-axis title
+            fig_promotion.update_yaxes(
+                title_text=promotion_label
+            )
+
+            fig_promotion.update_layout(
+                margin=dict(l=80)
+            )
+
+        else:
+
+            # Multiple stores: remove repeated y-axis titles
+            fig_promotion.update_yaxes(
+                title_text=None
+            )
+
+            fig_promotion.update_layout(
+                margin=dict(l=60)
+            )
+
+            # Display units above the chart
+            st.caption(
+                f"Y-axis: {promotion_label}"
+            )
+
+
+        st.plotly_chart(
+            fig_promotion,
+            use_container_width=True
+        )
+
+        st.caption(
+            "Each pair of bars compares average activity "
+            "on promotional and ordinary open days for "
+            "the same store and weekday. Only weekdays "
+            "with both types of observations are shown. "
+        )
+
+    # ---------------------------------------
+    # 7. PROMOTION SUMMARY TABLE
+    # ---------------------------------------
+
+    with st.expander("View Promotion Summary Data"):
+
+        summary_table = promotion_summary.copy()
+
+        summary_table["day_of_week"] = pd.Categorical(
+            summary_table["day_of_week"],
+            categories=weekday_order,
+            ordered=True
+        )
+
+        summary_table["promotion_status"] = pd.Categorical(
+            summary_table["promotion_status"],
+            categories=["No Promotion", "Promotion"],
+            ordered=True
+        )
+
         summary_table = summary_table.sort_values(
-            ["store_name", "precipitation_category"]
+            [
+                "store_name",
+                "day_of_week",
+                "promotion_status"
+            ]
         )
 
         st.dataframe(
             summary_table.rename(
                 columns={
                     "store_name": "Store",
-                    "precipitation_category": "Condition",
+                    "day_of_week": "Day of Week",
+                    "promotion_status": "Promotion Status",
                     "average_measure": "Average per Open Day",
                     "open_days": "Open Days"
                 }
@@ -855,12 +1428,6 @@ with tabs[3]:
             hide_index=True,
             use_container_width=True
         )
-
-
-# TAB 5: STORE EFFICIENCY
-with tabs[4]:
-
-    st.header("Store Efficiency")
 
 
 # TAB 6: FORECASTING

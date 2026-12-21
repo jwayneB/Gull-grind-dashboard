@@ -158,14 +158,24 @@ def clean_data(df):
     # 5. EFFICIENCY VARIABLES
     # ---------------------------------------
 
-    # Sales per customer
-    df["sales_per_customer"] = (
-        df["total_sales"] / df["customers"].replace(0, float("nan"))
-    )
+    # Sales per customer by product category
+    sales_variables = [
+        "total_sales",
+        "coffee_sales",
+        "ice_cream_sales",
+        "food_sales"
+    ]
+
+    for var in sales_variables:
+
+        df[f"{var}_per_customer"] = (
+            df[var] / df["customers"].replace(0, float("nan"))
+        )
 
     # Customers per staff hour
     df["customers_per_staff_hour"] = (
-        df["customers"] / df["staff_hours"].replace(0, float("nan"))
+        df["customers"] /
+        df["staff_hours"].replace(0, float("nan"))
     )
 
     return df
