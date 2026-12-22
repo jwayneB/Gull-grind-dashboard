@@ -1899,6 +1899,3 @@ with tabs[5]:
         "2026 forecast; the forecast includes the selected "
         "summer-temperature scenario."
     )
-
-    st.subheader("3% Price Increase")
-    st.write()
