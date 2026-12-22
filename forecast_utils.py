@@ -1,7 +1,14 @@
 import pandas as pd
 import numpy as np
 import patsy 
-import statsmodels.api as sm
+from sklearn.linear_model import Lasso
+from sklearn.preprocessing import StandardScaler
+from sklearn.pipeline import make_pipeline
+from sklearn.model_selection import TimeSeriesSplit
+
+PRICE_INCREASE_START_DATE = pd.Timestamp("2026-04-01")
+PRICE_INCREASE_RATE = 0.03
+
 
 def prepare_model_data(sales):
 
@@ -84,7 +91,8 @@ total_sales ~
     promo +
     temp_high_c +
     precip_mm +
-    time_trend
+    time_trend 
+    
 """
 
 CATEGORICAL_VARIABLES = [
@@ -93,13 +101,6 @@ CATEGORICAL_VARIABLES = [
     "holiday",
     "event",
     "brock_session"
-]
-
-CONTINUOUS_VARIABLES = [
-    "promo",
-    "temp_high_c",
-    "precip_mm",
-    "time_trend"
 ]
 
 # ---------------------------------------
@@ -119,22 +120,16 @@ total_sales ~
 """
 
 # ---------------------------------------
-# MODEL C: POOLED TOURIST-STORE OLS MODEL
+# STORE-SPECIFIC LASSO FORMULAS
 # ---------------------------------------
 
-POOLED_FORMULA = """
-total_sales ~
-    C(store_id) +
-    C(day_of_week) +
-    C(month) +
-    C(holiday) +
-    C(event) +
-    C(brock_session) +
-    promo +
-    temp_high_c +
-    precip_mm +
-    time_trend
-"""
+STORE_FORMULAS = {
+    "S01": MODEL_B_FORMULA,  # Without time trend
+    "S02": MODEL_FORMULA,
+    "S03": MODEL_FORMULA,
+    "S04": MODEL_FORMULA,
+    "S05": MODEL_FORMULA
+}
 
 
 # ---------------------------------------
@@ -146,8 +141,6 @@ def prepare_categories(training, validation):
     training = training.copy()
     validation = validation.copy()
 
-    unseen_categories = []
-
     for variable in CATEGORICAL_VARIABLES:
 
         # ---------------------------------------
@@ -157,22 +150,6 @@ def prepare_categories(training, validation):
         levels = sorted(
             training[variable].dropna().unique()
         )
-
-        # ---------------------------------------
-        # IDENTIFY UNSEEN VALIDATION CATEGORIES
-        # ---------------------------------------
-
-        unseen = (
-            set(validation[variable].dropna().unique())
-            - set(levels)
-        )
-
-        for category in sorted(unseen):
-
-            unseen_categories.append({
-                "Variable": variable,
-                "Unseen Category": category
-            })
 
         # ---------------------------------------
         # HANDLE UNSEEN MONTHS
@@ -269,7 +246,7 @@ def prepare_categories(training, validation):
                 f"in validation variable: {variable}"
             )
 
-    return training, validation, unseen_categories
+    return training, validation
 
 # ---------------------------------------
 # CONSTRUCT DESIGN MATRICES
@@ -322,40 +299,6 @@ def build_design_matrices(
         X_validation
     )
 
-
-# ---------------------------------------
-# DESIGN MATRIX DIAGNOSTICS
-# ---------------------------------------
-
-def inspect_design_matrix(X):
-
-    n_observations, n_predictors = X.shape
-
-    matrix_rank = np.linalg.matrix_rank(
-        X.to_numpy()
-    )
-
-    return {
-        "Observations": n_observations,
-        "Predictors": n_predictors,
-        "Matrix Rank": matrix_rank,
-        "Full Rank": matrix_rank == n_predictors,
-        "Redundant Columns": n_predictors - matrix_rank
-    }
-
-# ---------------------------------------
-# FIT OLS REGRESSION
-# ---------------------------------------
-
-def fit_ols_model(y_train, X_train):
-
-    model = sm.OLS(
-        y_train,
-        X_train
-    ).fit()
-
-    return model
-
 # ---------------------------------------
 # CALCULATE WEEKLY MAPE
 # ---------------------------------------
@@ -403,327 +346,726 @@ def calculate_weekly_mape(validation, predictions):
 
     return mape, weekly
 
+
 # ---------------------------------------
-# EVALUATE OLS MODEL
+# LASSO REGRESSION
 # ---------------------------------------
 
-def evaluate_ols_model(
-    y_train,
-    X_train,
-    validation,
-    X_validation
-):
+def fit_lasso_model(X_train, y_train, alpha):
 
-    # Fit regression
-    model = fit_ols_model(
-        y_train,
-        X_train
+    # Patsy already includes an intercept.
+    # Remove it because sklearn estimates
+    # the intercept separately.
+
+    X = X_train.drop(
+        columns="Intercept",
+        errors="ignore"
     )
 
-    # Predict validation sales
-    predictions = model.predict(
+    model = make_pipeline(
+        StandardScaler(),
+        Lasso(
+            alpha=alpha,
+            max_iter=100000,
+            tol=0.0001
+        )
+    )
+
+    model.fit(
+        X,
+        np.asarray(y_train).ravel()
+    )
+
+    return model
+
+
+# ---------------------------------------
+# LASSO PREDICTIONS
+# ---------------------------------------
+
+def predict_lasso(model, X):
+
+    X = X.drop(
+        columns="Intercept",
+        errors="ignore"
+    )
+
+    predictions = model.predict(X)
+
+    # Sales cannot be negative
+    predictions = np.maximum(
+        predictions,
+        0
+    )
+
+    return predictions
+
+
+# ---------------------------------------
+# SELECT LASSO PENALTY
+# ---------------------------------------
+
+def tune_lasso(
+    X_train,
+    y_train,
+    training,
+    alphas=None
+):
+
+    if alphas is None:
+
+        alphas = np.logspace(
+            -2,
+            3,
+            20
+        )
+
+    # Ensure chronological ordering
+    training = training.sort_values(
+        "date"
+    ).copy()
+
+    X_train = X_train.loc[
+        training.index
+    ]
+
+    y_train = y_train.loc[
+        training.index
+    ]
+
+    # Expanding-window cross-validation
+    tscv = TimeSeriesSplit(
+        n_splits=3
+    )
+
+    tuning_results = []
+
+    for alpha in alphas:
+
+        fold_mapes = []
+
+        for train_idx, test_idx in tscv.split(
+            X_train
+        ):
+
+            X_fold_train = X_train.iloc[
+                train_idx
+            ]
+
+            X_fold_test = X_train.iloc[
+                test_idx
+            ]
+
+            y_fold_train = y_train.iloc[
+                train_idx
+            ]
+
+            validation_fold = training.iloc[
+                test_idx
+            ].copy()
+
+            # Fit model on training fold only
+            model = fit_lasso_model(
+                X_fold_train,
+                y_fold_train,
+                alpha
+            )
+
+            # Predict validation fold
+            predictions = predict_lasso(
+                model,
+                X_fold_test
+            )
+
+            # Calculate weekly MAPE
+            fold_mape, _ = (
+                calculate_weekly_mape(
+                    validation_fold,
+                    predictions
+                )
+            )
+
+            if pd.notna(fold_mape):
+                fold_mapes.append(
+                    fold_mape
+                )
+
+        mean_mape = (
+            np.mean(fold_mapes)
+            if fold_mapes
+            else float("inf")
+        )
+
+        tuning_results.append({
+            "Alpha": alpha,
+            "CV Weekly MAPE": mean_mape
+        })
+
+    tuning_results = pd.DataFrame(
+        tuning_results
+    )
+
+    best_row = tuning_results.loc[
+        tuning_results["CV Weekly MAPE"].idxmin()
+    ]
+
+    best_alpha = float(
+        best_row["Alpha"]
+    )
+
+    return best_alpha, tuning_results
+
+
+# ---------------------------------------
+# EVALUATE LASSO
+# ---------------------------------------
+
+def evaluate_lasso_model(
+    X_train,
+    y_train,
+    training,
+    X_validation,
+    validation
+):
+
+    # Select penalty
+    best_alpha, tuning_results = tune_lasso(
+        X_train,
+        y_train,
+        training
+    )
+
+    # Fit final model using all training data
+    model = fit_lasso_model(
+        X_train,
+        y_train,
+        best_alpha
+    )
+
+    # Predict 2025
+    predictions = predict_lasso(
+        model,
         X_validation
     )
 
-    # Calculate weekly MAPE
+    if len(predictions) != len(validation):
+        raise ValueError(
+            "LASSO prediction count does not match "
+            "validation observations."
+        )
+
+    # Calculate validation MAPE
     mape, weekly = calculate_weekly_mape(
         validation,
         predictions
     )
 
-    # Extract coefficients
-    coefficients = pd.DataFrame({
-        "Variable": model.params.index,
-        "Coefficient": model.params.values
-    })
-
-    # Summary statistics
     results = {
-        "Adjusted R2": model.rsquared_adj,
-        "Weekly MAPE": mape,
-        "Training Observations": int(model.nobs),
-        "Predictors": X_train.shape[1]
+        "Best Alpha": best_alpha,
+        "Weekly MAPE": mape
     }
 
-    return model, results, coefficients, weekly
+    return (
+        model,
+        results,
+        weekly,
+        tuning_results
+    )
+
+# ---------------------------------------
+# FIT FINAL STORE-SPECIFIC LASSO MODEL
+# ---------------------------------------
+
+def fit_final_lasso(store_data, alpha):
+
+    store_data = (
+        store_data
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+
+    store_id = store_data["store_id"].iloc[0]
+    formula = STORE_FORMULAS[store_id]
+    store_train, _ = prepare_categories(
+        store_data,
+        store_data.copy()
+    )
+
+    y_train, X_train = patsy.dmatrices(
+        formula,
+        data=store_train,
+        return_type="dataframe"
+    )
+
+    if len(X_train) != len(store_train):
+        raise ValueError(
+            f"Training observations were dropped "
+            f"for store {store_id}."
+        )
+
+    model = fit_lasso_model(
+        X_train,
+        y_train,
+        alpha
+    )
+
+    return model, X_train.design_info
+# ---------------------------------------
+# FIT ALL FINAL LASSO MODELS
+# ---------------------------------------
+
+def fit_all_final_models(model_data):
+
+    fitted_models = {}
+    design_information = {}
+    validation_results = []
+
+    training_data, validation_data = split_model_data(
+        model_data
+    )
+
+    for store_id in sorted(
+        model_data["store_id"].unique()
+    ):
+
+        store_training = training_data[
+            training_data["store_id"] == store_id
+        ].copy()
+        store_validation = validation_data[
+            validation_data["store_id"] == store_id
+        ].copy()
+
+        store_training, store_validation = prepare_categories(
+            store_training,
+            store_validation
+        )
+
+        (
+            y_train,
+            X_train,
+            _,
+            X_validation
+        ) = build_design_matrices(
+            store_training,
+            store_validation,
+            formula=STORE_FORMULAS[store_id]
+        )
+
+        (
+            _,
+            evaluation,
+            validation_weekly,
+            _
+        ) = evaluate_lasso_model(
+            X_train,
+            y_train,
+            store_training,
+            X_validation,
+            store_validation
+        )
+
+        store_data = model_data[
+            model_data["store_id"] == store_id
+        ].copy()
+        model, design_info = fit_final_lasso(
+            store_data,
+            evaluation["Best Alpha"]
+        )
+
+        fitted_models[store_id] = model
+        design_information[store_id] = design_info
+        validation_results.append({
+            "store_id": store_id,
+            "Validation Weekly MAPE (%)": evaluation["Weekly MAPE"],
+            "Validation Weeks": len(validation_weekly)
+        })
+
+    return (
+        fitted_models,
+        design_information,
+        pd.DataFrame(validation_results)
+    )
 
 
 # ---------------------------------------
-# COMPARE SEPARATE AND POOLED OLS MODELS
+# GENERATE PRELIMINARY 2026 PREDICTIONS
+# ---------------------------------------
+
+def predict_2026_preliminary(
+    model,
+    design_info,
+    future_data
+):
+
+    future = future_data.copy()
+
+    # ---------------------------------------
+    # 1. PREPARE CATEGORICAL VARIABLES
+    # ---------------------------------------
+
+    future["holiday"] = (
+        future["holiday"].fillna("None")
+    )
+
+    future["event"] = (
+        future["event"].fillna("None")
+    )
+
+    open_days = future["open"] == 1
+    design_data = future.loc[open_days].copy()
+
+    for variable in CATEGORICAL_VARIABLES:
+
+        factor_info = next(
+            (
+                info
+                for factor, info in design_info.factor_infos.items()
+                if factor.name() == f"C({variable})"
+            ),
+            None
+        )
+
+        if factor_info is None:
+            raise ValueError(
+                f"No categorical design information "
+                f"found for {variable}."
+            )
+
+        levels = factor_info.categories
+        unseen = ~design_data[variable].isin(levels)
+
+        if variable == "month":
+
+            available_months = sorted(
+                int(month) for month in levels
+            )
+
+            if not available_months:
+                raise ValueError(
+                    "No observed training months."
+                )
+
+            design_data[variable] = design_data[variable].map(
+                lambda month: (
+                    month
+                    if month in levels
+                    else min(
+                        available_months,
+                        key=lambda candidate: (
+                            abs(candidate - month),
+                            candidate
+                        )
+                    )
+                )
+            )
+
+        elif variable in ["holiday", "event"]:
+
+            if "None" not in levels:
+                raise ValueError(
+                    f"No 'None' reference category "
+                    f"observed for {variable}."
+                )
+
+            design_data[variable] = design_data[variable].map(
+                lambda category: (
+                    category if category in levels else "None"
+                )
+            )
+
+        elif unseen.any():
+            raise ValueError(
+                f"Unseen categories in {variable}: "
+                f"{set(design_data.loc[unseen, variable])}"
+            )
+
+        design_data[variable] = pd.Categorical(
+            design_data[variable],
+            categories=levels
+        )
+
+        if design_data[variable].isna().any():
+            raise ValueError(
+                f"Missing categorical values remain "
+                f"in forecast variable: {variable}."
+            )
+
+    # ---------------------------------------
+    # 2. CONSTRUCT 2026 DESIGN MATRIX
+    # ---------------------------------------
+
+    if design_data.empty:
+        raw_predictions = np.array([])
+    else:
+        X_future = patsy.build_design_matrices(
+            [design_info],
+            design_data,
+            return_type="dataframe"
+        )[0]
+
+        if len(X_future) != len(design_data):
+            raise ValueError(
+                "Some open 2026 observations were dropped "
+                "during design matrix construction."
+            )
+
+        X_predict = X_future.drop(
+            columns="Intercept",
+            errors="ignore"
+        )
+
+        raw_predictions = model.predict(
+            X_predict
+        )
+
+    future["raw_prediction"] = 0.0
+    future.loc[open_days, "raw_prediction"] = raw_predictions
+
+    # ---------------------------------------
+    # 4. IDENTIFY NEGATIVE PREDICTIONS
+    # ---------------------------------------
+
+    future["negative_prediction"] = (
+        future["raw_prediction"] < 0
+    )
+
+    # ---------------------------------------
+    # 5. CLIP NEGATIVE PREDICTIONS
+    # ---------------------------------------
+
+    price_multiplier = np.where(
+        future["date"] >= PRICE_INCREASE_START_DATE,
+        1 + PRICE_INCREASE_RATE,
+        1
+    )
+
+    future["preliminary_sales"] = (
+        future["raw_prediction"].clip(lower=0)
+        * price_multiplier
+    )
+
+    # ---------------------------------------
+    # 6. APPLY STORE CLOSURES
+    # ---------------------------------------
+
+    future.loc[
+        future["open"] == 0,
+        "preliminary_sales"
+    ] = 0
+
+    return future
+
+
+# ---------------------------------------
+# PREPARE 2026 FORECAST PREDICTORS
+# ---------------------------------------
+
+def prepare_2026_predictors(sales, calendar):
+
+    # Preserve original inputs
+    history = sales.copy()
+    future = calendar.copy()
+
+    # ---------------------------------------
+    # 1. DATE VARIABLES
+    # ---------------------------------------
+
+    history["date"] = pd.to_datetime(
+        history["date"]
+    )
+
+    future["date"] = pd.to_datetime(
+        future["date"]
+    )
+
+    future["month"] = future["date"].dt.month
+
+    future["day_of_week"] = (
+        future["date"].dt.day_name()
+    )
+
+    future["time_trend"] = (
+        future["date"]
+        - pd.Timestamp("2022-01-01")
+    ).dt.days
+
+    # ---------------------------------------
+    # 2. HISTORICAL REGIONAL WEATHER
+    # ---------------------------------------
+
+    # One regional weather observation per date
+    daily_weather = (
+        history
+        .groupby("date", as_index=False)
+        .agg(
+            temp_high_c=("temp_high_c", "mean"),
+            precip_mm=("precip_mm", "mean")
+        )
+    )
+
+    # Identify calendar day
+    daily_weather["month"] = (
+        daily_weather["date"].dt.month
+    )
+
+    daily_weather["day"] = (
+        daily_weather["date"].dt.day
+    )
+
+    # ---------------------------------------
+    # 3. TYPICAL WEATHER BY CALENDAR DAY
+    # ---------------------------------------
+
+    typical_weather = (
+        daily_weather
+        .groupby(["month", "day"], as_index=False)
+        .agg(
+            temp_high_c=("temp_high_c", "mean"),
+            precip_mm=("precip_mm", "mean")
+        )
+    )
+
+    # ---------------------------------------
+    # 4. MERGE WEATHER INTO 2026 CALENDAR
+    # ---------------------------------------
+
+    future["day"] = future["date"].dt.day
+
+    future = future.merge(
+        typical_weather,
+        on=["month", "day"],
+        how="left",
+        validate="many_to_one"
+    )
+    
+
+    # Remove temporary variable
+    future = future.drop(
+        columns=["day"]
+    )
+
+    # ---------------------------------------
+    # 5. CATEGORICAL VARIABLES
+    # ---------------------------------------
+
+    future["holiday"] = (
+        future["holiday"].fillna("None")
+    )
+
+    future["event"] = (
+        future["event"].fillna("None")
+    )
+
+    # ---------------------------------------
+    # 6. SORT AND VALIDATE
+    # ---------------------------------------
+
+    future = future.sort_values(
+        ["date", "store_id"]
+    ).reset_index(drop=True)
+
+    if len(future) != len(calendar):
+
+        raise ValueError(
+            "The 2026 predictor dataset does not "
+            "match the calendar row count."
+        )
+
+    required_columns = [
+        "date",
+        "store_id",
+        "open",
+        "month",
+        "day_of_week",
+        "holiday",
+        "event",
+        "brock_session",
+        "promo",
+        "temp_high_c",
+        "precip_mm",
+        "time_trend"
+    ]
+
+    if future[required_columns].isna().any().any():
+
+        raise ValueError(
+            "Missing values remain in the "
+            "2026 predictor dataset."
+        )
+
+    return future
+
+
+def adjust_summer_temperature(
+    forecast_predictors,
+    temperature_change_c
+):
+
+    adjusted = forecast_predictors.copy()
+    summer_dates = adjusted["date"].dt.month.isin([6, 7, 8])
+    adjusted.loc[summer_dates, "temp_high_c"] += (
+        temperature_change_c
+    )
+    return adjusted
+
+
+# ---------------------------------------
+# PREDICT ALL STORES FOR 2026
+# ---------------------------------------
+
+def predict_all_stores_2026(
+    fitted_models,
+    design_information,
+    forecast_predictors
+):
+
+    predictions = []
+
+    for store_id in sorted(
+        forecast_predictors["store_id"].unique()
+    ):
+
+        store_future = forecast_predictors[
+            forecast_predictors["store_id"] == store_id
+        ].copy()
+
+        store_predictions = predict_2026_preliminary(
+            model=fitted_models[store_id],
+            design_info=design_information[store_id],
+            future_data=store_future
+        )
+
+        predictions.append(
+            store_predictions
+        )
+
+    forecast = pd.concat(
+        predictions,
+        ignore_index=True
+    )
+
+    forecast = forecast.sort_values(
+        ["date", "store_id"]
+    ).reset_index(drop=True)
+
+    return forecast
+
+
+# ---------------------------------------
+# FINAL LASSO TRAINING: 2022-2025
 # ---------------------------------------
 
 if __name__ == "__main__":
 
     from data_utils import load_data, clean_data
 
-    # ---------------------------------------
-    # 1. LOAD AND PREPARE DATA
-    # ---------------------------------------
-
-    sales_raw, stores, calendar = load_data()
-
-    sales = clean_data(sales_raw)
-
-    model_data = prepare_model_data(sales)
-
-    training, validation = split_model_data(
-        model_data
-    )
-
-    tourist_stores = ["S03", "S05"]
-
-    comparison_results = []
-
-    # ---------------------------------------
-    # 2. SEPARATE OLS MODELS
-    # ---------------------------------------
-
-    print("\n" + "=" * 60)
-    print("SEPARATE TOURIST-STORE MODELS")
-    print("=" * 60)
-
-    for store_id in tourist_stores:
-
-        store_train = training[
-            training["store_id"] == store_id
-        ].copy()
-
-        store_validation = validation[
-            validation["store_id"] == store_id
-        ].copy()
-
-        # Prepare categorical variables
-        (
-            store_train,
-            store_validation,
-            unseen
-        ) = prepare_categories(
-            store_train,
-            store_validation
-        )
-
-        # Niagara Falls: no time trend
-        if store_id == "S05":
-
-            formula = MODEL_B_FORMULA
-
-        else:
-
-            formula = MODEL_FORMULA
-
-        # Construct design matrices
-        (
-            y_train,
-            X_train,
-            y_validation,
-            X_validation
-        ) = build_design_matrices(
-            store_train,
-            store_validation,
-            formula=formula
-        )
-
-        # Fit and evaluate OLS
-        (
-            model,
-            results,
-            coefficients,
-            weekly
-        ) = evaluate_ols_model(
-            y_train,
-            X_train,
-            store_validation,
-            X_validation
-        )
-
-        comparison_results.append({
-            "Model": "Separate OLS",
-            "Store": store_id,
-            "Adjusted R2": results["Adjusted R2"],
-            "Weekly MAPE": results["Weekly MAPE"]
-        })
-
-        print(f"\nStore: {store_id}")
-
-        print(
-            f"Adjusted R²: "
-            f"{results['Adjusted R2']:.4f}"
-        )
-
-        print(
-            f"Weekly MAPE: "
-            f"{results['Weekly MAPE']:.2f}%"
-        )
-
-    # ---------------------------------------
-    # 3. PREPARE POOLED TOURIST DATA
-    # ---------------------------------------
-
-    pooled_train = training[
-        training["store_id"].isin(tourist_stores)
-    ].copy()
-
-    pooled_validation = validation[
-        validation["store_id"].isin(tourist_stores)
-    ].copy()
-
-    # Ensure consistent row ordering
-    pooled_train = pooled_train.sort_values(
-        ["store_id", "date"]
-    ).reset_index(drop=True)
-
-    pooled_validation = pooled_validation.sort_values(
-        ["store_id", "date"]
-    ).reset_index(drop=True)
-
-    # Prepare categorical variables
-    (
-        pooled_train,
-        pooled_validation,
-        unseen
-    ) = prepare_categories(
-        pooled_train,
-        pooled_validation
-    )
-
-    # ---------------------------------------
-    # 4. CONSTRUCT POOLED DESIGN MATRICES
-    # ---------------------------------------
-
-    (
-        y_train,
-        X_train,
-        y_validation,
-        X_validation
-    ) = build_design_matrices(
-        pooled_train,
-        pooled_validation,
-        formula=POOLED_FORMULA
-    )
-
-    # Check matrix rank
-    diagnostics = inspect_design_matrix(
-        X_train
-    )
-
-    print("\n" + "=" * 60)
-    print("POOLED TOURIST-STORE MODEL")
-    print("=" * 60)
-
-    print("\nDesign Matrix Diagnostics:")
-
-    for key, value in diagnostics.items():
-        print(f"{key}: {value}")
-
-    if not diagnostics["Full Rank"]:
-        raise ValueError(
-            "Pooled design matrix is not full rank."
-        )
-
-    # ---------------------------------------
-    # 5. FIT POOLED OLS
-    # ---------------------------------------
-
-    pooled_model = fit_ols_model(
-        y_train,
-        X_train
-    )
+    sales_raw, _, _ = load_data()
+    model_data = prepare_model_data(clean_data(sales_raw))
+    _, _, validation_results = fit_all_final_models(model_data)
 
     print(
-        f"\nPooled Adjusted R²: "
-        f"{pooled_model.rsquared_adj:.4f}"
-    )
-
-    # ---------------------------------------
-    # 6. GENERATE VALIDATION PREDICTIONS
-    # ---------------------------------------
-
-    pooled_predictions = (
-        pooled_model.predict(X_validation)
-        .clip(lower=0)
-        .to_numpy()
-    )
-
-    # Verify prediction count
-    if len(pooled_predictions) != len(pooled_validation):
-
-        raise ValueError(
-            "Prediction count does not match "
-            "validation observations."
-        )
-
-    pooled_validation = pooled_validation.copy()
-
-    pooled_validation["predicted_sales"] = (
-        pooled_predictions
-    )
-
-    # ---------------------------------------
-    # 7. EVALUATE EACH STORE
-    # ---------------------------------------
-
-    for store_id in tourist_stores:
-
-        store_results = pooled_validation[
-            pooled_validation["store_id"] == store_id
-        ].copy()
-
-        mape, weekly = calculate_weekly_mape(
-            store_results,
-            store_results["predicted_sales"]
-        )
-
-        comparison_results.append({
-            "Model": "Pooled OLS",
-            "Store": store_id,
-            "Adjusted R2": pooled_model.rsquared_adj,
-            "Weekly MAPE": mape
-        })
-
-        print(f"\nStore: {store_id}")
-
-        print(
-            f"Weekly MAPE: {mape:.2f}%"
-        )
-
-    # ---------------------------------------
-    # 8. DISPLAY COMPARISON
-    # ---------------------------------------
-
-    comparison = pd.DataFrame(
-        comparison_results
-    )
-
-    print("\n" + "=" * 60)
-    print("MODEL COMPARISON")
-    print("=" * 60)
-
-    print(
-        comparison.to_string(
+        validation_results.to_string(
             index=False,
-            float_format=lambda x: f"{x:.4f}"
-        )
-    )
-
-    # ---------------------------------------
-    # 9. COMPARE WEEKLY MAPE
-    # ---------------------------------------
-
-    mape_comparison = comparison.pivot(
-        index="Store",
-        columns="Model",
-        values="Weekly MAPE"
-    )
-
-    mape_comparison["Improvement"] = (
-        mape_comparison["Separate OLS"]
-        - mape_comparison["Pooled OLS"]
-    )
-
-    print("\nWeekly MAPE Comparison:")
-
-    print(
-        mape_comparison.to_string(
-            float_format=lambda x: f"{x:.2f}"
+            float_format=lambda value: f"{value:.2f}"
         )
     )

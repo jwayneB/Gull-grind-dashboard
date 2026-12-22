@@ -94,9 +94,6 @@ st.write(
 
     The resulting estimates are applied consistently
     across all stores.
-
-    Original missing observations are identified
-    using binary missingness indicators.
     """
 )
 
@@ -125,20 +122,6 @@ st.write(
     """
 )
 
-st.subheader("Missingness Indicators")
 
-st.write(
-    """
-    Binary missingness indicators are created
-    before imputation.
-
-    Each indicator equals 1 when the original
-    measurement was missing and 0 otherwise.
-
-    These indicators remain in the cleaned
-    dataset, allowing imputed observations
-    to be identified during analysis.
-    """
-)
 
 

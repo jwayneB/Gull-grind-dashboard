@@ -2,10 +2,18 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import numpy as np
+
 from data_utils import (
     load_data, 
     clean_data,
     get_summary_metrics
+)
+from forecast_utils import (
+    prepare_model_data,
+    prepare_2026_predictors,
+    adjust_summer_temperature,
+    fit_all_final_models,
+    predict_all_stores_2026
 )
 
 
@@ -15,11 +23,37 @@ st.set_page_config(
 )
 st.title("Gull & Grind Café & Creamery")
 
+
+@st.cache_resource(show_spinner="Validating and fitting store forecast models...")
+def get_forecast_models(model_data):
+    return fit_all_final_models(model_data)
+
+
 # Load datasets
 sales_raw, stores, calendar = load_data()
 
 # Create working copy
 sales = clean_data(sales_raw)
+
+# ---------------------------------------
+# PREPARE 2026 FORECAST
+# ---------------------------------------
+
+model_data = prepare_model_data(sales)
+
+forecast_predictors = prepare_2026_predictors(
+    sales,
+    calendar
+)
+
+# Fit final models
+(
+    fitted_models,
+    design_information,
+    validation_results
+) = get_forecast_models(
+    model_data
+)
 
 # ---------------------------------------
 # GLOBAL FILTERS
@@ -68,6 +102,13 @@ selected_measure = st.sidebar.selectbox(
 )
 
 measure_column = measure_options[selected_measure]
+is_currency_measure = measure_column != "customers"
+measure_hover_format = (
+    ":$,.2f" if is_currency_measure else ":,.2f"
+)
+currency_column = st.column_config.NumberColumn(
+    format="$%.2f"
+)
 
 # ---------------------------------------
 # FILTER HISTORICAL DATA
@@ -108,6 +149,8 @@ valid_duration = (
 
 comparison_available = False
 previous_metrics = None
+comparison_current_metrics = None
+comparable_stores = []
 
 if valid_duration:
 
@@ -121,29 +164,52 @@ if valid_duration:
         (sales["date"] <= previous_end)
     ].copy()
 
-    # Check that all selected stores have complete
-    # records for the previous comparison period
-    expected_dates = pd.date_range(
+    expected_current_dates = pd.date_range(
+        start,
+        end,
+        freq="D"
+    )
+    expected_previous_dates = pd.date_range(
         previous_start,
         previous_end,
         freq="D"
     )
 
-    expected_index = pd.MultiIndex.from_product(
-        [selected_stores, expected_dates],
-        names=["store_name", "date"]
-    )
+    for store_name in selected_stores:
+        current_dates = pd.DatetimeIndex(
+            filtered_sales.loc[
+                filtered_sales["store_name"] == store_name,
+                "date"
+            ].unique()
+        )
+        previous_dates = pd.DatetimeIndex(
+            previous_sales.loc[
+                previous_sales["store_name"] == store_name,
+                "date"
+            ].unique()
+        )
 
-    actual_index = pd.MultiIndex.from_frame(
-        previous_sales[["store_name", "date"]]
-    )
+        if (
+            expected_current_dates.difference(current_dates).empty
+            and expected_previous_dates.difference(previous_dates).empty
+        ):
+            comparable_stores.append(store_name)
 
-    comparison_available = (
-        len(expected_index.difference(actual_index)) == 0
-    )
+    comparison_available = bool(comparable_stores)
 
     if comparison_available:
-        previous_metrics = get_summary_metrics(previous_sales)
+        comparison_current_sales = filtered_sales[
+            filtered_sales["store_name"].isin(comparable_stores)
+        ]
+        comparison_previous_sales = previous_sales[
+            previous_sales["store_name"].isin(comparable_stores)
+        ]
+        comparison_current_metrics = get_summary_metrics(
+            comparison_current_sales
+        )
+        previous_metrics = get_summary_metrics(
+            comparison_previous_sales
+        )
 
 
 def percent_change(current, previous):
@@ -160,7 +226,7 @@ def get_delta(metric):
         return None
 
     change = percent_change(
-        current_metrics[metric],
+        comparison_current_metrics[metric],
         previous_metrics[metric]
     )
 
@@ -200,7 +266,7 @@ with tabs[0]:
     with col1:
         st.metric(
             label="Total Sales",
-            value=f"${current_metrics['total_sales']:,.0f}",
+            value=f"${current_metrics['total_sales']:,.2f}",
             delta=get_delta("total_sales")
         )
  
@@ -239,11 +305,23 @@ with tabs[0]:
     elif not comparison_available:
  
         st.caption(
-            "Year-over-year comparisons are unavailable "
-            "because the equivalent previous-year "
-            "observations are incomplete."
+            "Year-over-year comparisons are unavailable because "
+            "none of the selected stores have complete records "
+            "for both periods."
         )
  
+    elif len(comparable_stores) < len(selected_stores):
+
+        excluded_stores = sorted(
+            set(selected_stores) - set(comparable_stores)
+        )
+        st.caption(
+            "Year-over-year deltas use stores with complete "
+            "records in both periods. Current metric values "
+            "include all selected stores; excluded from deltas: "
+            f"{', '.join(excluded_stores)}."
+        )
+
     else:
  
         st.caption(
@@ -345,6 +423,15 @@ with tabs[1]:
         hovermode="x unified",
         legend_title_text="Store"
     )
+
+    if is_currency_measure:
+        fig.update_yaxes(tickformat="$,.2f")
+        fig.update_traces(
+            hovertemplate=(
+                "%{x|%Y-%m-%d}<br>%{y:$,.2f}"
+                "<extra>%{fullData.name}</extra>"
+            )
+        )
 
     # ---------------------------------------
     # DISPLAY CHART
@@ -495,7 +582,7 @@ with tabs[2]:
     # 6. SET AXIS UNITS
     # ---------------------------------------
 
-    if measure_column == "customers":
+    if not is_currency_measure:
 
         y_label = "Average Customers per Open Day"
 
@@ -540,6 +627,9 @@ with tabs[2]:
         legend_title_text="Store",
         hovermode="closest"
     )
+
+    if is_currency_measure:
+        fig.update_yaxes(tickformat="$,.2f")
 
     # ---------------------------------------
     # 8. DISPLAY CHART
@@ -626,6 +716,14 @@ with tabs[2]:
                     "average_measure": "Average per Open Day"
                 }
             ),
+            column_config=(
+                {
+                    "Total": currency_column,
+                    "Average per Open Day": currency_column
+                }
+                if is_currency_measure
+                else None
+            ),
             hide_index=True,
             use_container_width=True
         )
@@ -667,7 +765,7 @@ with tabs[3]:
         )
 
         # Define measurement units
-        if measure_column == "customers":
+        if not is_currency_measure:
 
             y_label = "Customers (transactions)"
 
@@ -741,7 +839,7 @@ with tabs[3]:
                     "date": True,
                     "store_name": False,
                     "temp_high_c": ":.1f",
-                    measure_column: ":,.2f"
+                    measure_column: measure_hover_format
                 },
                 opacity=0.6
             )
@@ -751,6 +849,8 @@ with tabs[3]:
                 yaxis_title=y_label,
                 legend_title_text="Store"
             )
+            if is_currency_measure:
+                fig_temp.update_yaxes(tickformat="$,.2f")
 
             st.plotly_chart(
                 fig_temp,
@@ -879,7 +979,7 @@ with tabs[3]:
                 ]
             },
             hover_data={
-                "average_measure": ":,.2f",
+                "average_measure": measure_hover_format,
                 "open_days": True
             }
         )
@@ -892,6 +992,8 @@ with tabs[3]:
                 range=[0, fixed_y_max]
             )
         )
+        if is_currency_measure:
+            fig_threshold.update_yaxes(tickformat="$,.2f")
 
 
         st.plotly_chart(
@@ -917,6 +1019,11 @@ with tabs[3]:
                         "average_measure": "Average per Open Day",
                         "open_days": "Open Days"
                     }
+                ),
+                column_config=(
+                    {"Average per Open Day": currency_column}
+                    if is_currency_measure
+                    else None
                 ),
                 hide_index=True,
                 use_container_width=True
@@ -964,7 +1071,7 @@ with tabs[3]:
                 "precipitation_category": ["Dry", "Wet"]
             },
             hover_data={
-                "average_measure": ":,.2f",
+                "average_measure": measure_hover_format,
                 "open_days": True
             }
         )
@@ -974,6 +1081,8 @@ with tabs[3]:
             yaxis_title=average_label,
             legend_title_text="Store"
         )
+        if is_currency_measure:
+            fig_precip.update_yaxes(tickformat="$,.2f")
 
         st.plotly_chart(
             fig_precip,
@@ -1013,6 +1122,11 @@ with tabs[3]:
                         "average_measure": "Average per Open Day",
                         "open_days": "Open Days"
                     }
+                ),
+                column_config=(
+                    {"Average per Open Day": currency_column}
+                    if is_currency_measure
+                    else None
                 ),
                 hide_index=True,
                 use_container_width=True
@@ -1179,7 +1293,11 @@ with tabs[4]:
             efficiency_column: efficiency_label
         },
         hover_data={
-            efficiency_column: ":,.2f"
+            efficiency_column: (
+                ":$,.2f"
+                if efficiency_column == "sales_per_customer"
+                else ":,.2f"
+            )
         }
     )
 
@@ -1188,6 +1306,8 @@ with tabs[4]:
         yaxis_title=efficiency_label,
         showlegend=False
     )
+    if efficiency_column == "sales_per_customer":
+        fig_efficiency.update_yaxes(tickformat="$,.2f")
 
     st.plotly_chart(
         fig_efficiency,
@@ -1277,7 +1397,7 @@ with tabs[4]:
     # 6. PROMOTION COMPARISON CHART
     # ---------------------------------------
 
-    if measure_column == "customers":
+    if not is_currency_measure:
 
         promotion_label = (
             "Average Customers per Open Day (transactions)"
@@ -1323,7 +1443,7 @@ with tabs[4]:
                 ]
             },
             hover_data={
-                "average_measure": ":,.2f",
+                "average_measure": measure_hover_format,
                 "open_days": True
             },
             height=max(
@@ -1342,8 +1462,10 @@ with tabs[4]:
             xaxis_title="Day of Week",
             legend_title_text="Promotion Status"
         )
+        if is_currency_measure:
+            fig_promotion.update_yaxes(tickformat="$,.2f")
 
-                # ---------------------------------------
+        # ---------------------------------------
         # Y-AXIS FORMATTING
         # ---------------------------------------
 
@@ -1425,6 +1547,11 @@ with tabs[4]:
                     "open_days": "Open Days"
                 }
             ),
+            column_config=(
+                {"Average per Open Day": currency_column}
+                if is_currency_measure
+                else None
+            ),
             hide_index=True,
             use_container_width=True
         )
@@ -1434,3 +1561,344 @@ with tabs[4]:
 with tabs[5]:
 
     st.header("Forecasting")
+
+    st.write(
+        "Daily sales forecasts for 2026 "
+        "using store-specific LASSO regression models."
+    )
+
+    st.info(
+        "Negative raw predictions are floored at $0.00. The model "
+        "was fit using historical sales from 2022 to 2025. "
+        "Nonnegative forecasts are multiplied by 1.03 once "
+        "from April 1 onward to account for the 3% price increase."
+    )
+
+    st.subheader("2025 Model Validation")
+    st.write(
+        "Each store's model is tuned on 2022–2024 and "
+        "validated against 2025 weekly sales."
+    )
+
+    overall_weekly_mape = np.average(
+        validation_results["Validation Weekly MAPE (%)"],
+        weights=validation_results["Validation Weeks"]
+    )
+    st.metric(
+        "Overall Weekly MAPE",
+        f"{overall_weekly_mape:.1f}%"
+    )
+
+    validation_display = validation_results.merge(
+        stores[["store_id", "store_name"]],
+        on="store_id",
+        how="left"
+    ).rename(
+        columns={
+            "store_name": "Store",
+            "Validation Weekly MAPE (%)": "Weekly MAPE (%)",
+            "Validation Weeks": "Weeks Evaluated"
+        }
+    )
+    validation_display["Weekly MAPE (%)"] = (
+        validation_display["Weekly MAPE (%)"].round(1)
+    )
+
+    st.dataframe(
+        validation_display[
+            ["Store", "Weekly MAPE (%)", "Weeks Evaluated"]
+        ].sort_values("Store"),
+        hide_index=True,
+        use_container_width=True
+    )
+
+    st.caption(
+        "Weekly MAPE is the average percent error across "
+        "2025 store-weeks; the overall result is weighted "
+        "by each store's number of valid weeks."
+    )
+
+    # ---------------------------------------
+    # 1. SUMMER WEATHER SCENARIO
+    # ---------------------------------------
+
+    st.subheader("Summer Temperature What-If")
+    summer_temperature_change = st.slider(
+        "Change typical high temperatures in June–August (°C)",
+        min_value=-5.0,
+        max_value=5.0,
+        value=0.0,
+        step=0.5,
+        help=(
+            "Adjusts typical summer temperatures before "
+            "recalculating the 2026 forecast."
+        )
+    )
+
+    scenario_predictors = adjust_summer_temperature(
+        forecast_predictors,
+        summer_temperature_change
+    )
+    scenario_forecast = predict_all_stores_2026(
+        fitted_models,
+        design_information,
+        scenario_predictors
+    )
+
+    st.caption(
+        f"June–August temperatures are shifted by "
+        f"{summer_temperature_change:+.1f}°C; other inputs "
+        "stay unchanged. Use 0°C for the typical-weather forecast."
+    )
+
+    # ---------------------------------------
+    # 2. FILTER DISPLAYED STORES
+    # ---------------------------------------
+
+    displayed_forecast = scenario_forecast[
+        scenario_forecast["store_name"].isin(
+            selected_stores
+        )
+    ].copy()
+
+    
+    # ---------------------------------------
+    # 3. DAILY PREDICTIONS
+    # ---------------------------------------
+
+    st.subheader("Daily Forecast Data")
+
+    st.dataframe(
+        displayed_forecast[
+            [
+                "date",
+                "store_name",
+                "open",
+                "temp_high_c",
+                "precip_mm",
+                "preliminary_sales"
+            ]
+        ].rename(
+            columns={
+                "date": "Date",
+                "store_name": "Store",
+                "open": "Open",
+                "temp_high_c": "Typical High (°C)",
+                "precip_mm": "Typical Precipitation (mm)",
+                "preliminary_sales": "Forecast Sales (CAD)"
+            }
+        ),
+        column_config={
+            "Forecast Sales (CAD)": currency_column
+        },
+        hide_index=True,
+        use_container_width=True
+    )
+
+    # ---------------------------------------
+    # 4. STORE-LEVEL FORECAST TOTALS
+    # ---------------------------------------
+
+    st.subheader("Forecast Sales by Store")
+
+    forecast_totals = (
+        scenario_forecast
+        .groupby("store_name", as_index=False)
+        .agg(
+            forecast_2026=("preliminary_sales", "sum"),
+            closed_days=("open", lambda x: (x == 0).sum())
+        )
+    )
+
+    # Historical 2025 sales
+    actual_2025 = sales[
+        sales["date"].dt.year == 2025
+    ].groupby(
+        "store_name",
+        as_index=False
+    )["total_sales"].sum()
+
+    actual_2025 = actual_2025.rename(
+        columns={
+            "total_sales": "actual_2025"
+        }
+    )
+
+    forecast_totals = forecast_totals.merge(
+        actual_2025,
+        on="store_name",
+        how="left"
+    )
+
+    forecast_totals["change_percent"] = (
+        100
+        * (
+            forecast_totals["forecast_2026"]
+            - forecast_totals["actual_2025"]
+        )
+        / forecast_totals["actual_2025"]
+    )
+
+    st.dataframe(
+        forecast_totals[
+            forecast_totals["store_name"].isin(
+                selected_stores
+            )
+        ].rename(
+            columns={
+                "store_name": "Store",
+                "forecast_2026": "2026 Forecast (CAD)",
+                "closed_days": "Closed Days",
+                "actual_2025": "2025 Actual (CAD)",
+                "change_percent": "Change vs. 2025 (%)"
+            }
+        ),
+        column_config={
+            "2026 Forecast (CAD)": currency_column,
+            "2025 Actual (CAD)": currency_column
+        },
+        hide_index=True,
+        use_container_width=True
+    )
+
+    # ---------------------------------------
+    # 5. 2025 ACTUAL VS. 2026 FORECAST
+    # ---------------------------------------
+
+    st.subheader("2025 Actual vs. 2026 Forecast")
+    comparison_period = st.radio(
+        "Sales totals",
+        options=["Weekly", "Monthly"],
+        horizontal=True
+    )
+
+    actual_comparison = sales.loc[
+        (sales["date"].dt.year == 2025)
+        & sales["store_name"].isin(selected_stores),
+        ["date", "store_name", "total_sales"]
+    ].rename(
+        columns={"total_sales": "sales"}
+    ).copy()
+    actual_comparison["comparison_year"] = "2025 Actual"
+
+    forecast_comparison = displayed_forecast[
+        ["date", "store_name", "preliminary_sales"]
+    ].rename(
+        columns={"preliminary_sales": "sales"}
+    ).copy()
+    forecast_comparison["comparison_year"] = "2026 Forecast"
+
+    comparison_data = pd.concat(
+        [actual_comparison, forecast_comparison],
+        ignore_index=True
+    )
+
+    if comparison_period == "Weekly":
+        year_start = (
+            comparison_data["date"].dt.to_period("Y").dt.start_time
+        )
+        comparison_data["period"] = (
+            (
+                (comparison_data["date"] - year_start).dt.days
+                + year_start.dt.day_of_week
+            )
+            // 7
+            + 1
+        )
+        period_label = "Week of Year (Monday–Sunday)"
+    else:
+        comparison_data["period"] = (
+            comparison_data["date"].dt.month
+        )
+        period_label = "Month"
+
+    period_sales = (
+        comparison_data
+        .groupby(
+            ["store_name", "comparison_year", "period"],
+            as_index=False
+        )["sales"]
+        .sum()
+    )
+
+    fig_comparison = px.line(
+        period_sales,
+        x="period",
+        y="sales",
+        color="store_name",
+        line_dash="comparison_year",
+        markers=True,
+        title=(
+            f"2025 Actual vs. 2026 Forecast "
+            f"by {'Week' if comparison_period == 'Weekly' else 'Month'}"
+        ),
+        labels={
+            "period": period_label,
+            "sales": "Sales (CAD)",
+            "store_name": "Store",
+            "comparison_year": "Series"
+        }
+    )
+    fig_comparison.update_yaxes(tickformat="$,.2f")
+    fig_comparison.update_traces(
+        hovertemplate=(
+            "%{x}<br>%{y:$,.2f}"
+            "<extra>%{fullData.name}</extra>"
+        )
+    )
+
+    if comparison_period == "Weekly":
+        fig_comparison.update_xaxes(
+            tickmode="linear",
+            dtick=4
+        )
+    else:
+        fig_comparison.update_xaxes(
+            tickmode="array",
+            tickvals=list(range(1, 13)),
+            ticktext=[
+                "Jan", "Feb", "Mar", "Apr",
+                "May", "Jun", "Jul", "Aug",
+                "Sep", "Oct", "Nov", "Dec"
+            ]
+        )
+
+    st.plotly_chart(
+        fig_comparison,
+        use_container_width=True
+    )
+
+    comparison_table = period_sales.pivot(
+        index=["store_name", "period"],
+        columns="comparison_year",
+        values="sales"
+    ).reset_index()
+    comparison_table.columns.name = None
+    comparison_table = comparison_table.rename(
+        columns={
+            "store_name": "Store",
+            "period": period_label,
+            "2025 Actual": "2025 Actual (CAD)",
+            "2026 Forecast": "2026 Forecast (CAD)"
+        }
+    )
+
+    with st.expander(f"View {comparison_period.lower()} sales totals"):
+        st.dataframe(
+            comparison_table,
+            column_config={
+                "2025 Actual (CAD)": currency_column,
+                "2026 Forecast (CAD)": currency_column
+            },
+            hide_index=True,
+            use_container_width=True
+        )
+
+    st.caption(
+        "Compare each store's 2025 actual sales with its "
+        "2026 forecast; the forecast includes the selected "
+        "summer-temperature scenario."
+    )
+
+    st.subheader("3% Price Increase")
+    st.write()
